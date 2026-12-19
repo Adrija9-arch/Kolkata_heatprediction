@@ -1,0 +1,3 @@
+model,east_test_pixels,mae_c
+Western training mean,38265,4.942786551202786
+Random Forest,38265,3.3843208524334374
