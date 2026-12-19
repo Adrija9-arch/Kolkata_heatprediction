@@ -1,0 +1,135 @@
+# 1. Install and import the libraries
+%pip -q install rasterio
+
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import rasterio
+from google.colab import files
+from rasterio.plot import plotting_extent
+
+
+# 2. Upload the three GeoTIFFs
+print("Select the Observed, Predicted, and Error .tif files together.")
+uploaded = files.upload()
+
+# Use only files selected in this upload.
+tif_paths = [
+    Path(name) for name in uploaded
+    if Path(name).suffix.lower() in {".tif", ".tiff"}
+]
+
+
+# 3. Find each map by its Earth Engine filename
+def find_map(keyword):
+    matches = [
+        path for path in tif_paths
+        if keyword.lower() in path.stem.lower()
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected one TIFF with '{keyword}' in its filename. "
+            f"Found {len(matches)}. Selected files: {[p.name for p in tif_paths]}"
+        )
+    return matches[0]
+
+
+paths = {
+    "Observed": find_map("Observed"),
+    "Predicted": find_map("Predicted"),
+    "Error": find_map("Error"),
+}
+
+
+# 4. Read the pixel values and check that the three maps line up
+layers = {}
+reference_grid = None
+
+for label, path in paths.items():
+    with rasterio.open(path) as src:
+        grid = (src.crs, src.transform, src.width, src.height)
+
+        if reference_grid is None:
+            reference_grid = grid
+            extent = plotting_extent(src)
+        elif grid != reference_grid:
+            raise ValueError(
+                f"The {label} raster has a different grid. "
+                "Check that all three exports use the same East Kolkata "
+                "region, coordinate system, and pixel grid."
+            )
+
+        data = np.ma.masked_invalid(src.read(1, masked=True))
+        if data.count() == 0:
+            raise ValueError(f"The {label} raster has no valid pixels.")
+
+        layers[label] = data
+        print(f"{label}: {path.name} | valid pixels: {data.count():,}")
+
+observed = layers["Observed"]
+predicted = layers["Predicted"]
+error = layers["Error"]
+
+
+# 5. Set the colour scales
+# Observed and predicted maps share one scale so their colours are comparable.
+temp_min = min(float(observed.min()), float(predicted.min()))
+temp_max = max(float(observed.max()), float(predicted.max()))
+
+# Centre the error scale on zero. Error = predicted minus observed.
+error_limit = float(np.ma.abs(error).max())
+if error_limit == 0:
+    error_limit = 1.0
+
+
+# 6. Draw the three maps side by side
+fig, axes = plt.subplots(1, 3, figsize=(16, 5), layout="constrained")
+
+def draw_map(ax, data, title, palette, low, high):
+    image = ax.imshow(
+        data,
+        extent=extent,
+        origin="upper",
+        cmap=palette,
+        vmin=low,
+        vmax=high,
+        interpolation="nearest"
+    )
+    ax.set_title(title, fontsize=12)
+    ax.set_axis_off()
+    return image
+
+
+heat_image = draw_map(
+    axes[0], observed, "Observed surface temperature",
+    "inferno", temp_min, temp_max
+)
+
+draw_map(
+    axes[1], predicted, "Random Forest prediction",
+    "inferno", temp_min, temp_max
+)
+
+error_image = draw_map(
+    axes[2], error, "Prediction error",
+    "RdBu_r", -error_limit, error_limit
+)
+
+fig.colorbar(
+    heat_image, ax=axes[:2], orientation="horizontal",
+    shrink=0.65, pad=0.04, label="Land surface temperature (°C)"
+)
+fig.colorbar(
+    error_image, ax=axes[2], orientation="horizontal",
+    shrink=0.85, pad=0.04, label="Predicted − observed (°C)"
+)
+
+fig.suptitle("Eastern Kolkata | Landsat 9 | 25 April 2024", fontsize=15)
+
+
+# 7. Save, display, and download the finished figure
+output_file = "kolkata_three_heat_maps.png"
+fig.savefig(output_file, dpi=300, bbox_inches="tight", facecolor="white")
+plt.show()
+files.download(output_file)

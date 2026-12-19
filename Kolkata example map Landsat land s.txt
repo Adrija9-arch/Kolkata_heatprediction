@@ -1,0 +1,372 @@
+// Kolkata example: map Landsat land surface temperature
+// and print one example pixel temperature from each study area.
+
+// 1. DEFINE THE TWO STUDY AREAS
+// Rectangle coordinates are in this order:
+// [western longitude, southern latitude, eastern longitude, northern latitude]
+
+var westArea = ee.Geometry.Rectangle(
+  [88.28, 22.53, 88.34, 22.59], null, false
+);
+
+var eastArea = ee.Geometry.Rectangle(
+  [88.40, 22.53, 88.46, 22.59], null, false
+);
+
+var studyAreas = ee.FeatureCollection([
+  ee.Feature(westArea, {area: 'West'}),
+  ee.Feature(eastArea, {area: 'East'})
+]);
+
+// 2. LOAD THE LANDSAT 9 IMAGE FOR 25 APRIL 2024
+var scene = ee.Image('LANDSAT/LC09/C02/T1_L2/LC09_138044_20240425');
+
+print('Landsat product', scene.get('LANDSAT_PRODUCT_ID'));
+print('Image date', scene.date().format('YYYY-MM-dd'));
+
+// 3. SELECT CLEAR LAND PIXELS
+// QA_PIXEL records quality flags for each pixel.
+// Bits 0–5 flag fill, dilated cloud, cirrus, cloud, shadow, or snow.
+// Bit 7 flags water.
+var qa = scene.select('QA_PIXEL');
+var clearSky = qa.bitwiseAnd(63).eq(0);
+var land = qa.bitwiseAnd(1 << 7).eq(0);
+var clearLand = clearSky.and(land);
+
+// 4. CALCULATE LAND SURFACE TEMPERATURE IN DEGREES CELSIUS
+// First apply the Landsat scale and offset to get kelvin.
+// Then subtract 273.15 to convert kelvin to Celsius.
+var surfaceTempC = scene.select('ST_B10')
+  .multiply(0.00341802)
+  .add(149.0)
+  .subtract(273.15)
+  .updateMask(clearLand)
+  .rename('LST_C');
+
+// 5. DISPLAY THE TEMPERATURE MAP AND BOTH BOUNDARIES
+var temperatureStyle = {
+  min: 25,
+  max: 50,
+  palette: ['2166ac', '67a9cf', 'ffffbf', 'fdae61', 'b2182b']
+};
+
+Map.centerObject(studyAreas, 12);
+Map.addLayer(
+  surfaceTempC.clipToCollection(studyAreas),
+  temperatureStyle,
+  'Land surface temperature (°C)'
+);
+
+function drawBoundary(region, colour, label) {
+  var feature = ee.FeatureCollection([ee.Feature(region)]);
+  var outline = feature.style({
+    color: colour,
+    fillColor: '00000000',
+    width: 2
+  });
+  Map.addLayer(outline, {}, label);
+}
+
+drawBoundary(westArea, '222222', 'West boundary — training area');
+drawBoundary(eastArea, '9026ad', 'East boundary — test area');
+
+// 6. READ ONE VALID PIXEL FROM EACH AREA
+// The fixed seed makes the example repeatable.
+// Each printed value is a single pixel, not an area average.
+function printPixelReading(region, label) {
+  var pixels = surfaceTempC.sample({
+    region: region,
+    scale: 30,
+    numPixels: 200,
+    seed: 42,
+    dropNulls: true
+  });
+
+  var reading = ee.Algorithms.If(
+    pixels.size().gt(0),
+    pixels.aggregate_first('LST_C'),
+    'No valid temperature pixel in this sample'
+  );
+
+  print(label, reading);
+}
+
+printPixelReading(westArea, 'West example pixel (°C)');
+printPixelReading(eastArea, 'East example pixel (°C)');
+// DAY 1 — STEP 2: Create the predictors and inspect a training example.
+
+// 1. Convert the stored Landsat values to surface reflectance.
+var reflectance = scene.select(['SR_B4', 'SR_B5', 'SR_B6'])
+  .multiply(0.0000275)
+  .add(-0.2)
+  .updateMask(clearLand);
+
+var red = reflectance.select('SR_B4');
+var nir = reflectance.select('SR_B5');    // Near infrared
+var swir = reflectance.select('SR_B6');   // Shortwave infrared
+
+// 2. Calculate NDVI and NDBI for each pixel.
+// Require non-negative reflectance and a positive denominator.
+var ndviSum = nir.add(red);
+var ndvi = nir.subtract(red).divide(ndviSum)
+  .updateMask(nir.gte(0).and(red.gte(0)).and(ndviSum.gt(0)))
+  .rename('NDVI');
+
+var ndbiSum = swir.add(nir);
+var ndbi = swir.subtract(nir).divide(ndbiSum)
+  .updateMask(swir.gte(0).and(nir.gte(0)).and(ndbiSum.gt(0)))
+  .rename('NDBI');
+
+// 3. Add both maps. They start switched off.
+// In the Layers panel, turn on one at a time to explore it.
+Map.addLayer(ndvi.clipToCollection(studyAreas), {
+  min: -0.2, max: 0.8,
+  palette: ['a6611a', 'f5f5dc', '006837']
+}, 'Step 2 | NDVI — vegetation', false);
+
+Map.addLayer(ndbi.clipToCollection(studyAreas), {
+  min: -0.5, max: 0.5,
+  palette: ['2166ac', 'f7f7f7', 'b35806']
+}, 'Step 2 | NDBI — built-up indicator', false);
+
+// 4. Stack the two predictors and the observed temperature.
+var modelImage = ndvi.addBands(ndbi).addBands(surfaceTempC);
+print('Step 2 | Band names', modelImage.bandNames());
+
+// 5. Preview five western pixels that have all three values.
+var westPreview = modelImage.sample({
+  region: westArea,
+  scale: 30,
+  numPixels: 100,
+  seed: 42,
+  dropNulls: true
+}).limit(5);
+
+print('Step 2 | Five example western pixels', westPreview);
+// DAY 1 — STEP 3: Train in West and predict in East.
+
+// 1. Build the training table from western pixels.
+var westTraining = modelImage.sample({
+  region: westArea,
+  scale: 30,
+  numPixels: 2000,
+  seed: 42,
+  dropNulls: true,
+  geometries: false
+});
+
+print('Step 3 | Valid western training pixels', westTraining.size());
+
+// 2. Train the Random Forest to predict temperature in degrees Celsius.
+var predictorNames = ['NDVI', 'NDBI'];
+
+var heatModel = ee.Classifier.smileRandomForest({
+  numberOfTrees: 50,
+  minLeafPopulation: 5,
+  seed: 42
+})
+  .setOutputMode('REGRESSION')
+  .train({
+    features: westTraining,
+    classProperty: 'LST_C',
+    inputProperties: predictorNames
+  });
+
+// 3. Predict eastern temperatures using only the two predictor bands.
+var eastPredictedC = modelImage
+  .select(predictorNames)
+  .clip(eastArea)
+  .classify(heatModel, 'Predicted_LST_C');
+
+// 4. Use the same colour scale as the observed temperature map.
+Map.addLayer(eastPredictedC, temperatureStyle,
+  'Map 2 | Predicted temperature in East (°C)');
+  // STEP 4: Evaluate the model in East.
+
+// 1. Calculate the benchmark using only the western training data.
+var westMeanC = ee.Number(westTraining.aggregate_mean('LST_C'));
+print('Step 4 | Western training mean (°C)', westMeanC);
+
+// 2. Calculate signed prediction error at each valid eastern pixel.
+// Positive = predicted too hot. Negative = predicted too cool.
+var eastObservedC = surfaceTempC.clip(eastArea);
+
+var eastErrorC = eastPredictedC
+  .subtract(eastObservedC)
+  .rename('RF_error_C');
+
+// 3. Calculate absolute errors so hot and cool errors cannot cancel out.
+var rfAbsError = eastErrorC.abs().rename('RF_MAE_C');
+
+var baselineAbsError = eastObservedC
+  .subtract(westMeanC)
+  .abs()
+  .updateMask(eastErrorC.mask())  // Evaluate the same pixels as the forest.
+  .rename('Baseline_MAE_C');
+
+// 4. Average each method's absolute errors across East.
+var errorMetrics = rfAbsError.addBands(baselineAbsError).reduceRegion({
+  reducer: ee.Reducer.mean(),
+  geometry: eastArea,
+  crs: surfaceTempC.projection(),
+  scale: 30,
+  maxPixels: 1e7
+});
+
+print('Step 4 | Eastern mean absolute errors (°C)', errorMetrics);
+
+// 5. Display Map 3. The range controls the colours only.
+Map.addLayer(eastErrorC, {
+  min: -5,
+  max: 5,
+  palette: ['2166ac', '92c5de', 'f7f7f7', 'f4a582', 'b2182b']
+}, 'Map 3 | East prediction error (°C)');
+// STEP 5: Compare observed and predicted temperatures in East.
+
+// 1. Pair the observed and predicted values at each pixel.
+var eastPairs = eastObservedC.rename('Observed_C')
+  .addBands(eastPredictedC.rename('Predicted_C'));
+
+// 2. Sample eastern pixels to keep the chart readable.
+// The Step 4 accuracy metrics still use all valid eastern pixels.
+var plotPixels = eastPairs.sample({
+  region: eastArea,
+  scale: 30,
+  numPixels: 500,
+  seed: 42,
+  dropNulls: true,
+  geometries: false
+});
+
+// 3. Give the chart a reference line where predicted = observed.
+var chartRows = plotPixels.map(function(pixel) {
+  return pixel.set('Perfect_match_C', pixel.get('Observed_C'));
+}).sort('Observed_C');
+
+print('Step 5 | Pixels shown in chart', chartRows.size());
+
+// 4. Plot Random Forest predictions and the perfect-match line.
+var temperatureChart = ui.Chart.feature.byFeature(
+  chartRows,
+  'Observed_C',
+  ['Predicted_C', 'Perfect_match_C']
+)
+  .setChartType('ScatterChart')
+  .setSeriesNames(['Random Forest prediction', 'Perfect match'])
+  .setOptions({
+    title: 'Eastern Kolkata study area | 25 April 2024',
+    hAxis: {title: 'Landsat land surface temperature (°C)'},
+    vAxis: {title: 'Predicted land surface temperature (°C)'},
+    series: {
+      0: {color: '#2166ac', pointSize: 3, lineWidth: 0},
+      1: {color: '#333333', pointSize: 0, lineWidth: 1}
+    },
+    legend: {position: 'bottom'}
+  });
+
+print(temperatureChart);
+// STEP 6: Create a three-panel results figure for the README.
+
+// Show the same valid pixels in all three panels.
+var figureMask = eastErrorC.mask();
+
+var figureMaps = [
+  eastObservedC.updateMask(figureMask),
+  eastPredictedC.updateMask(figureMask),
+  eastErrorC
+];
+
+var figureTitles = [
+  'A. Landsat surface temperature',
+  'B. Random Forest prediction',
+  'C. Prediction error'
+];
+
+var errorStyle = {
+  min: -5,
+  max: 5,
+  palette: ['2166ac', '92c5de', 'f7f7f7', 'f4a582', 'b2182b']
+};
+
+var figureStyles = [temperatureStyle, temperatureStyle, errorStyle];
+
+// Each thumbnail uses the same extent and orientation.
+function makeFigurePanel(index) {
+  var style = figureStyles[index];
+  var thumbnail = ui.Thumbnail({
+    image: figureMaps[index].visualize(style),
+    params: {region: eastArea, dimensions: 240, format: 'png'}
+  });
+
+  var legend = ui.Panel({
+    layout: ui.Panel.Layout.flow('horizontal')
+  });
+
+  style.palette.forEach(function(colour, i) {
+    var value = style.min +
+      (style.max - style.min) * i / (style.palette.length - 1);
+
+    legend.add(ui.Panel([
+      ui.Label('', {
+        backgroundColor: '#' + colour,
+        width: '38px',
+        height: '9px',
+        margin: '0'
+      }),
+      ui.Label(String(Number(value.toFixed(2))), {
+        fontSize: '10px',
+        margin: '2px 0 0 0'
+      })
+    ]));
+  });
+
+  return ui.Panel([
+    ui.Label(figureTitles[index], {fontWeight: 'bold'}),
+    thumbnail,
+    ui.Label(index === 2 ? 'Predicted − observed (°C)' : 'Temperature (°C)'),
+    legend
+  ], null, {margin: '4px'});
+}
+
+var figureRow = ui.Panel({
+  layout: ui.Panel.Layout.flow('horizontal')
+});
+
+[0, 1, 2].forEach(function(index) {
+  figureRow.add(makeFigurePanel(index));
+});
+
+var resultsFigure = ui.Panel([
+  ui.Label('Surface temperature in the eastern Kolkata study area', {
+    fontWeight: 'bold', fontSize: '16px'
+  }),
+  ui.Label('25 April 2024 | Landsat 9 | Random Forest trained in West'),
+  figureRow
+]);
+
+print(resultsFigure);
+// Export the three eastern maps on the original Landsat pixel grid.
+var exportGrid = surfaceTempC.projection().getInfo();
+var commonMask = eastErrorC.mask();
+var noDataValue = -9999;
+
+function exportEastMap(image, fileName) {
+  Export.image.toDrive({
+    image: image.updateMask(commonMask)
+      .toFloat()
+      .unmask(noDataValue),
+    description: fileName,
+    folder: 'Kolkata_Urban_Heat',
+    fileNamePrefix: fileName,
+    region: eastArea,
+    crs: exportGrid.crs,
+    crsTransform: exportGrid.transform,
+    fileFormat: 'GeoTIFF',
+    formatOptions: {noData: noDataValue},
+    maxPixels: 1e8
+  });
+}
+
+exportEastMap(eastObservedC, 'Kolkata_East_Observed_LST_C_20240425');
+exportEastMap(eastPredictedC, 'Kolkata_East_RF_Predicted_LST_C_20240425');
+exportEastMap(eastErrorC, 'Kolkata_East_RF_Error_C_20240425');
